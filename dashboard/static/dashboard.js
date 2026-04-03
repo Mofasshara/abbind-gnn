@@ -105,9 +105,9 @@ function fmt(n, decimals = 2) {
   return Number(n).toFixed(decimals);
 }
 
-function scoreColor(score, lo = -12, hi = -6) {
-  // Green gradient: lo (best) → hi (worst)
-  const t = clamp((score - lo) / (hi - lo), 0, 1);  // 0 = best, 1 = worst
+function scoreColor(score, lo = 0, hi = 1) {
+  // Green gradient: hi (best, score=1) → dim (worst, score=0)
+  const t = clamp(1 - (score - lo) / (hi - lo + 1e-9), 0, 1);  // 0 = best, 1 = worst
   // Interpolate #10b981 → #1c2333
   const r = Math.round(16  + t * (28 - 16));
   const g = Math.round(185 + t * (35 - 185));
@@ -461,9 +461,9 @@ function renderCandidatesTable(sequences) {
     return;
   }
 
-  // Sort by observed_score ascending (more negative = better binding)
+  // Sort by observed_score descending (higher score = better binding, 0→1 scale)
   const sorted = [...sequences].sort((a, b) =>
-    (a.observed_score ?? a.predicted_score ?? 0) - (b.observed_score ?? b.predicted_score ?? 0)
+    (b.observed_score ?? b.predicted_score ?? 0) - (a.observed_score ?? a.predicted_score ?? 0)
   );
 
   const allObs = sorted.map(s => s.observed_score ?? s.predicted_score ?? 0);
@@ -532,7 +532,7 @@ function updateStatTiles(response, iterSetting) {
 
   const best = response.best_observed_score;
   ui.statBest.textContent    = best != null ? fmt(best) : '—';
-  ui.statBestSub.textContent = best != null ? 'ΔG kcal/mol (lower = stronger)' : 'ΔG kcal/mol';
+  ui.statBestSub.textContent = best != null ? 'binding score (higher = stronger)' : 'binding score (0–1)';
 }
 
 /* ─────────────────────────────────────────────────────────────
@@ -595,11 +595,12 @@ async function runDesign() {
 
   const totalIter = parseInt(ui.sIterations.value, 10);
   const payload   = {
-    antigen_sequence:        antigenSeq,
-    n_iterations:            totalIter,
-    candidates_per_iteration: parseInt(ui.sCandidates.value, 10),
-    mutation_rate:           parseFloat(ui.sMutation.value),
-    focus_cdr:               ui.cdrFocus.value,
+    antigen_sequence:   antigenSeq,
+    iterations:         totalIter,
+    candidates_per_iter: parseInt(ui.sCandidates.value, 10),
+    mutation_rate:      parseFloat(ui.sMutation.value),
+    focus_cdr:          ui.cdrFocus.value,
+    top_k:              10,
   };
 
   // — UI: enter running state —
@@ -693,7 +694,7 @@ async function runPredict() {
 
     const data = await res.json();
 
-    const scoreVal   = data.predicted_score ?? data.score ?? data.binding_score;
+    const scoreVal   = data.binding_score ?? data.predicted_score ?? data.score;
     const uncertainty = data.uncertainty;
     const stability   = data.stability_score;
 
@@ -702,10 +703,10 @@ async function runPredict() {
     ui.predictResult.innerHTML    = `
       <div style="display:flex;flex-direction:column;gap:6px;">
         <div style="display:flex;justify-content:space-between;">
-          <span style="color:#64748b;font-size:11px;">Predicted ΔG</span>
+          <span style="color:#64748b;font-size:11px;">Binding Score</span>
           <span style="font-family:'JetBrains Mono',monospace;color:#00d4aa;font-size:13px;font-weight:700;">
-            ${fmt(scoreVal)} kcal/mol
-            ${uncertainty != null ? `<span style="color:#475569;font-size:10px;">±${fmt(uncertainty)}</span>` : ''}
+            ${fmt(scoreVal)}
+            ${uncertainty != null ? `<span style="color:#475569;font-size:10px;"> ±${fmt(uncertainty)}</span>` : ''}
           </span>
         </div>
         ${stability != null ? `
@@ -715,7 +716,7 @@ async function runPredict() {
         </div>` : ''}
       </div>`;
 
-    toast('success', 'Prediction Complete', `ΔG = ${fmt(scoreVal)} kcal/mol`);
+    toast('success', 'Prediction Complete', `Binding score = ${fmt(scoreVal)} (0–1 scale)`);
 
   } catch (err) {
     ui.predictResult.className     = 'predict-result predict-error';
