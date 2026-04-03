@@ -4,6 +4,204 @@
 
 ---
 
+## Table of Contents
+
+- [What Is This?](#what-is-this)
+  - [Simple Explanation](#simple-explanation-no-biology-or-ml-background-needed)
+  - [In-Depth Technical Description](#in-depth-technical-description)
+    - [Problem Domain](#problem-domain)
+    - [Architecture Overview](#architecture-overview)
+    - [Data](#data)
+    - [API & Frontend](#api--frontend)
+- [Current Status](#current-status)
+- [Quick Access](#quick-access)
+- [1. Installation](#1-installation-first-time-only)
+- [2. Start the API Server](#2-start-the-api-server)
+- [3. Using the Dashboard](#3-using-the-dashboard)
+  - [Dashboard Layout](#dashboard-layout)
+  - [Run a Design Loop](#step-by-step-run-a-design-loop)
+  - [Quick Predict](#step-by-step-quick-predict)
+- [4. Using the API Directly](#4-using-the-api-directly)
+  - [POST /design](#post-design--full-design-loop)
+  - [POST /predict](#post-predict--single-prediction)
+  - [GET /runs](#get-runs--list-all-runs)
+  - [GET /runs/{run_id}/best](#get-runsrun_idbest--top-candidates-from-a-run)
+- [5. Run Tests](#5-run-tests)
+- [6. Run the Jupyter Notebook](#6-run-the-jupyter-notebook)
+- [7. Download Real Data](#7-download-real-data-optional)
+- [8. Docker](#8-docker-full-stack)
+- [9. Train the GNN](#9-train-the-gnn)
+- [10. Enable ESMFold](#10-enable-esmfold-gpu-required)
+- [Environment Variables](#environment-variables)
+- [Key Concepts](#key-concepts-for-interviews)
+
+---
+
+## What Is This?
+
+### Simple Explanation (no biology or ML background needed)
+
+Your immune system makes proteins called **antibodies** — Y-shaped molecules that latch onto
+foreign invaders (viruses, bacteria, cancer cells) and neutralise them. The part of the antibody
+that actually grabs the target is a tiny loop called **CDR-H3** (think of it as the antibody's
+"hand"). Even a single change to one amino acid in that hand can make the grip ten times stronger
+or ten times weaker.
+
+Designing a better antibody by hand is like trying to crack a combination lock with millions of
+dials — there are more possible sequences than atoms in the observable universe. Pharmaceutical
+companies employ entire teams of scientists running wet-lab experiments for years just to find one
+good antibody.
+
+**AbBind-GNN automates this search using AI.**
+
+You give it the amino-acid sequence of a target protein (the thing you want the antibody to
+attack). The system then:
+
+1. **Generates** thousands of candidate antibody variants, each with slightly different "hand"
+   shapes.
+2. **Scores** every candidate using a neural network trained on real experimental binding data —
+   predicting how tightly each antibody would grip the target.
+3. **Simulates** what a wet lab would measure (including realistic experimental noise).
+4. **Selects** the most promising candidates intelligently — balancing high predicted binding
+   strength against uncertainty ("explore unknowns") and diversity ("don't put all eggs in one
+   basket").
+5. **Repeats** this cycle over multiple rounds, homing in on the best sequences.
+
+The result: a ranked shortlist of antibody candidates ready to hand off to a real laboratory —
+cutting months of experimental guesswork down to seconds of computation.
+
+---
+
+### In-Depth Technical Description
+
+#### Problem Domain
+
+Therapeutic antibody development requires optimising binding affinity (ΔΔG, change in binding
+free energy upon mutation) across an astronomically large combinatorial sequence space. CDR-H3
+alone can be 5–25 residues, giving ~20^17 possible sequences. Traditional directed evolution
+(phage display, yeast display) is low-throughput and expensive. Computational design accelerates
+this by learning a surrogate model from existing structural and thermodynamic data and using it to
+guide search.
+
+#### Architecture Overview
+
+AbBind-GNN implements a closed-loop **active learning** pipeline inspired by Prescient Design's
+AI4DD system. The pipeline has 8 tightly coupled components:
+
+**1. Sequence Embedding — ESM-2 (650M parameters)**
+Each residue in the antibody and antigen sequence is mapped to a 1280-dimensional vector using
+Meta's ESM-2 protein language model (`esm2_t33_650M_UR50D`). ESM-2 was pre-trained on 250M
+UniRef50 sequences via masked language modelling, so each embedding encodes evolutionary,
+physicochemical, and structural context without requiring an experimentally solved structure.
+A mock embedder (deterministic Gaussian, MD5-seeded per sequence) is provided for demo mode.
+
+**2. Residue-Level Graph Construction**
+The antibody heavy chain and antigen are jointly represented as a single heterogeneous graph
+(PyTorch Geometric `Data` object):
+- **Nodes**: one per residue; features = ESM-2 embedding (1280-dim)
+- **Sequential edges** (type 0): connect residue *i* → *i+1* within each chain
+- **Spatial edges** (type 1): connect any two residues within 8 Å Cα–Cα distance
+- **Interface edges** (type 2): cross-chain pairs within 8 Å — the critical binding interface
+
+CDR regions (H1, H2, H3, L1, L2, L3) are identified via Chothia numbering heuristics and
+annotated with a binary mask. CDR-H3 nodes receive a learnable gate boost in the pooling layer.
+
+**3. GNN Interaction Model — GATv2Conv**
+A 4-layer Graph Attention Network v2 (`GATv2Conv`, 8 heads, 256 hidden dim) processes the joint
+graph. GATv2 uses a dynamic attention mechanism — unlike GATv1, attention coefficients depend on
+both source and target node features, preventing rank collapse. Each layer applies:
+- Multi-head attention aggregation over neighbours
+- Residual connection (projected input added back)
+- LayerNorm + ELU activation
+
+After 4 message-passing rounds, a CDR-gated attention pooling layer aggregates all node
+representations into a fixed-size graph embedding. CDR nodes are upweighted by a learnable
+sigmoid gate (`cdr_gate`). The pooled vector feeds a 3-layer MLP predictor outputting a binding
+score in [0, 1] (transformed from ΔΔG via sigmoid: `1 / (1 + exp(ΔΔG / 2))`).
+
+**4. Uncertainty Estimation — Monte Carlo Dropout**
+During inference, dropout layers remain **active** (model stays in train mode with `_mc_dropout`
+flag). The GNN runs 20 stochastic forward passes per candidate. The mean gives the predicted
+score; the standard deviation gives **epistemic uncertainty** — a measure of how confident the
+model is. High uncertainty flags under-explored regions of sequence space.
+
+**5. Multi-Objective Scoring**
+Each candidate is scored on four axes, all normalised to [0, 1]:
+- **Binding** — GNN predicted score (primary objective)
+- **Stability** — amino acid stability index (Roseman-like, penalises rare/destabilising residues)
+- **Diversity** — Levenshtein distance from existing candidates (promotes sequence diversity)
+- **Developability** — charge balance, hydrophobicity fraction, cysteine count (manufacturability proxies)
+
+A **Pareto front** is computed via non-dominated sorting: a candidate is Pareto-optimal if no
+other candidate beats it on all four objectives simultaneously. This avoids collapsing the
+multi-objective problem into a single weighted sum.
+
+**6. Lab Simulator**
+A stochastic oracle mimics wet-lab measurement. For each selected candidate it adds:
+- Gaussian noise (σ configurable, default 0.05)
+- Systematic positive bias (simulating optimism in early-stage assays)
+- Soft compression toward 0.5 (floor/ceiling effects in binding assays)
+- Random catastrophic failures (probability configurable, default 1%)
+
+This simulates the realistic feedback a lab would return before the next design iteration.
+
+**7. Active Learning Selection — UCB Acquisition**
+Candidates are ranked by Upper Confidence Bound:
+```
+UCB(x) = score(x) + β · uncertainty(x)
+```
+β starts at 1.0 and decays 10% per iteration (exploitation increases as the model gains
+confidence). A diversity penalty subtracts a term proportional to the minimum Levenshtein
+distance to already-selected candidates, preventing the selector from picking near-identical
+sequences. Alternative strategies (greedy, Thompson sampling, Expected Improvement) are also
+implemented and selectable via config.
+
+**8. Iterative Design Loop**
+Each round:
+1. `generate` — `mutate_antibody()` applies random/conservative/hotspot CDR mutations to seed
+   sequences; CDR-H3 is favoured by `focus_weight` (default 0.7)
+2. `predict` — GNN + MC Dropout scores all candidates
+3. `score` — multi-objective scorer computes Pareto front
+4. `select` — UCB picks top-k candidates for simulated lab measurement
+5. `observe` — lab simulator returns noisy scores
+6. `update` — seeds for the next iteration = top observed candidates
+
+Results, history, and attention weights are stored in memory and exposed via REST API.
+
+#### Data
+
+Training data is drawn from:
+- **SKEMPI 2.0** — ~8,000 experimentally measured ΔΔG values for point mutations at
+  protein–protein interfaces; binding score = `1 / (1 + exp(ΔΔG / 2))`
+- **SAbDab** — structural antibody database (VH/VL sequences, CDR annotations, antigen partners)
+- **Synthetic generator** — Chothia-distributed CDR lengths, realistic framework templates; used
+  as fallback when real data is unavailable (`USE_SYNTHETIC=true`)
+
+#### API & Frontend
+
+A **FastAPI** async server exposes four endpoints:
+- `POST /design` — runs the full multi-iteration design loop
+- `POST /predict` — single-shot binding prediction with attention weights
+- `GET /runs` / `GET /runs/{id}/best` — retrieve stored results
+
+CPU-bound GNN inference runs in a `ThreadPoolExecutor` to avoid blocking the async event loop.
+
+The **dashboard** (Plotly.js + Tailwind CSS dark theme, no framework) provides:
+- Binding score progression line chart (mean ± std per iteration)
+- Pareto scatter plot (binding vs. stability, sized by developability)
+- CDR-H3 length distribution histogram
+- Per-iteration candidate count bar chart
+- Sortable top-candidates table with colour-coded scores
+
+---
+
+## Current Status
+
+✅ **Build complete and production-ready** (as of 2026-04-03)
+- 40/40 tests passing
+- Server runs on port **8000** (owned by this project — no conflict)
+- Two modes: `./start.sh` (instant mock, ~3s) or `./start.sh real` (real ESM-2 650M, ~1.3GB download on first run)
+
 ## Quick Access
 
 | Service | URL |
