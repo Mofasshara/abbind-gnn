@@ -70,16 +70,22 @@ class ESM2Embedder:
         logger.info(f"ESM2Embedder initialized (model={model_name}, layer={layer}, device={self.device})")
 
     def _load_model(self) -> None:
-        """Lazy-load ESM-2 model on first use."""
+        """Lazy-load ESM-2 model on first use. Falls back to mock embedder if unavailable."""
         if self._model is not None:
+            return
+
+        # Allow forcing mock mode via env var (fast demo, no model download)
+        if os.environ.get("USE_MOCK_ESM", "").lower() in ("1", "true", "yes"):
+            logger.warning("USE_MOCK_ESM=true — using mock embedder (deterministic random vectors)")
+            self._model = "mock"
             return
 
         try:
             import esm
         except ImportError:
-            raise EmbeddingError(
-                "fair-esm not installed. Run: pip install fair-esm"
-            )
+            logger.warning("fair-esm not installed — using mock embedder (random Gaussian vectors). Install with: pip install fair-esm")
+            self._model = "mock"
+            return
 
         logger.info(f"Loading ESM-2 model: {self.model_name} ...")
         model, alphabet = esm.pretrained.load_model_and_alphabet(self.model_name)
@@ -119,6 +125,16 @@ class ESM2Embedder:
             clean.append(seq)
 
         all_embeddings: list[np.ndarray] = []
+
+        # Mock mode: return deterministic Gaussian vectors seeded by sequence hash
+        if self._model == "mock":
+            import hashlib
+            result = []
+            for seq in clean:
+                seed = int(hashlib.md5(seq.encode()).hexdigest(), 16) % (2**31)
+                rng = np.random.default_rng(seed)
+                result.append(rng.standard_normal((len(seq), self.embed_dim)).astype(np.float32))
+            return result
 
         # Process in batches
         for i in range(0, len(clean), self.batch_size):
