@@ -126,7 +126,7 @@ score in [0, 1] (transformed from ΔΔG via sigmoid: `1 / (1 + exp(ΔΔG / 2))`)
 
 **4. Uncertainty Estimation — Monte Carlo Dropout**
 During inference, dropout layers remain **active** (model stays in train mode with `_mc_dropout`
-flag). The GNN runs 20 stochastic forward passes per candidate. The mean gives the predicted
+flag). The GNN runs 20 stochastic forward passes per candidate (evaluates each candidate 20 times). The mean gives the predicted
 score; the standard deviation gives **epistemic uncertainty** — a measure of how confident the
 model is. High uncertainty flags under-explored regions of sequence space.
 
