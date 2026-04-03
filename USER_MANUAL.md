@@ -653,6 +653,25 @@ A standard fully-connected feedforward neural network. In AbBind-GNN, a 3-layer 
 (with ReLU activations and dropout) takes the pooled graph embedding as input and outputs
 the final binding score prediction.
 
+**LayerNorm — Layer Normalisation**
+A normalisation technique applied after each GATv2Conv layer. For each node's feature
+vector, it subtracts the mean and divides by the standard deviation across the feature
+dimension, then applies learnable scale and shift parameters. Unlike BatchNorm (which
+normalises across the batch), LayerNorm normalises within each individual sample —
+making it well-suited for graphs where the number of nodes varies across examples.
+In AbBind-GNN it stabilises training by preventing internal covariate shift across the
+4-layer GNN stack.
+
+**ELU — Exponential Linear Unit**
+The activation function applied after each GATv2Conv + LayerNorm block. Defined as:
+- `ELU(x) = x` if x > 0
+- `ELU(x) = α(eˣ − 1)` if x ≤ 0 (α = 1.0 by default)
+
+Unlike ReLU, ELU produces negative outputs for negative inputs rather than clipping to
+zero. This means the mean activation is closer to zero, which reduces bias shift and
+speeds up learning. The smooth, non-zero gradient for negative inputs also avoids the
+"dying ReLU" problem where neurons become permanently inactive.
+
 ---
 
 ### Pipeline & System
