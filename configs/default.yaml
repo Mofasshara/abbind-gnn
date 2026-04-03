@@ -1,0 +1,135 @@
+# AbBind-GNN v3 — Default Configuration
+
+# ──────────────────────────────────────────────
+# Data
+# ──────────────────────────────────────────────
+data:
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  synthetic_dir: "data/synthetic"
+  use_synthetic: false          # set true to skip downloads and use generated data
+  skempi_url: "https://life.bsc.es/pid/skempi2/database/download/skempi_v2.csv"
+  sabdab_summary_url: "https://opig.stats.ox.ac.uk/webapps/sabdab-sabpred/sabdab/summary/all/"
+  max_sequence_length: 512
+  train_split: 0.8
+  val_split: 0.1
+  test_split: 0.1
+  random_seed: 42
+
+# ──────────────────────────────────────────────
+# Embeddings
+# ──────────────────────────────────────────────
+embeddings:
+  esm_model: "esm2_t33_650M_UR50D"   # 650M param ESM-2
+  esm_layer: 33                        # final layer repr
+  embed_dim: 1280
+  use_esmfold: false                   # gate: set USE_ESMFOLD=true env var to override
+  esmfold_cache_dir: "data/raw/structures"
+  batch_size: 8
+  device: "auto"                       # auto → mps if available, else cpu
+
+# ──────────────────────────────────────────────
+# Graph
+# ──────────────────────────────────────────────
+graph:
+  distance_threshold: 8.0             # Å — spatial edge cutoff
+  interface_threshold: 8.0            # Å — cross-chain interface edge cutoff
+  node_feature_dim: 1280              # matches ESM embed_dim
+  edge_feature_dim: 16
+  max_nodes: 600                      # max residues per complex graph
+  add_sequence_edges: true            # connect sequential residues
+
+# ──────────────────────────────────────────────
+# GNN Model
+# ──────────────────────────────────────────────
+model:
+  hidden_dim: 256
+  num_layers: 4
+  num_heads: 8                        # GATv2Conv attention heads
+  dropout: 0.2
+  mc_dropout_samples: 20             # forward passes for uncertainty
+  residual: true
+  pooling: "attention"               # attention pooling over nodes
+  output_dim: 1                      # binding score
+
+# ──────────────────────────────────────────────
+# Training
+# ──────────────────────────────────────────────
+training:
+  epochs: 100
+  batch_size: 32
+  learning_rate: 1.0e-4
+  weight_decay: 1.0e-5
+  scheduler: "cosine"
+  warmup_steps: 100
+  gradient_clip: 1.0
+  early_stopping_patience: 15
+  checkpoint_dir: "models/checkpoints"
+  mlflow_experiment: "abbind_gnn_v3"
+
+# ──────────────────────────────────────────────
+# Scoring (multi-objective)
+# ──────────────────────────────────────────────
+scoring:
+  weights:
+    binding: 0.50
+    stability: 0.20
+    diversity: 0.15
+    developability: 0.15
+  stability_threshold: 0.0           # ΔG threshold (kcal/mol proxy)
+  diversity_radius: 5                # Levenshtein distance for diversity scoring
+  pareto_front: true                 # use Pareto front selection
+
+# ──────────────────────────────────────────────
+# Lab Simulator
+# ──────────────────────────────────────────────
+simulator:
+  noise_sigma: 0.05                  # Gaussian noise std on predicted score
+  systematic_bias: 0.0               # optional global bias
+  failure_rate: 0.05                 # 5% chance of catastrophic failure (score=0)
+  seed: 42
+
+# ──────────────────────────────────────────────
+# Active Learning
+# ──────────────────────────────────────────────
+active_learning:
+  strategy: "ucb"                    # ucb | greedy | thompson
+  beta: 2.0                          # UCB exploration weight
+  budget_per_round: 10               # sequences to evaluate per iteration
+  total_budget: 100
+  diversity_bonus: 0.1               # penalize near-duplicate selections
+
+# ──────────────────────────────────────────────
+# Design Loop
+# ──────────────────────────────────────────────
+design:
+  iterations: 5
+  candidates_per_iter: 50
+  top_k: 10                          # keep top-k per iteration
+  cdr_regions: ["H1", "H2", "H3", "L1", "L2", "L3"]
+  focus_cdr: "H3"                    # primary mutation focus
+  mutation_rate: 0.2                 # fraction of CDR residues to mutate
+  allowed_mutations: "all"           # all | conservative | custom
+  seed_sequence: null                # optional starting antibody sequence
+
+# ──────────────────────────────────────────────
+# API
+# ──────────────────────────────────────────────
+api:
+  host: "0.0.0.0"
+  port: 8000
+  workers: 1
+  reload: false
+  log_level: "info"
+  max_request_size_mb: 50
+
+# ──────────────────────────────────────────────
+# Logging & Governance
+# ──────────────────────────────────────────────
+logging:
+  log_dir: "logs"
+  log_level: "INFO"
+  save_sequence_history: true
+  save_score_history: true
+  save_mutation_history: true
+  mlflow_tracking_uri: "mlruns"

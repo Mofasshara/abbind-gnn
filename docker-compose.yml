@@ -1,0 +1,54 @@
+version: "3.9"
+
+services:
+  # ── AbBind-GNN API ────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: abbind_api
+    ports:
+      - "8000:8000"
+    environment:
+      - USE_ESMFOLD=false
+      - USE_SYNTHETIC=true    # use synthetic data for demo
+      - LOG_LEVEL=INFO
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+      - ./logs:/app/logs
+    depends_on:
+      - mlflow
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # ── MLflow Tracking Server ────────────────────────────────────────────────
+  mlflow:
+    image: python:3.11-slim
+    container_name: abbind_mlflow
+    command: >
+      bash -c "pip install mlflow -q &&
+               mlflow server
+               --host 0.0.0.0
+               --port 5000
+               --backend-store-uri /mlruns
+               --default-artifact-root /mlruns"
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow_data:/mlruns
+    restart: unless-stopped
+
+  # ── Dashboard (served by API at /) ────────────────────────────────────────
+  # The FastAPI app serves the dashboard at http://localhost:8000/
+  # No separate container needed.
+
+volumes:
+  mlflow_data:
