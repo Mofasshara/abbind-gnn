@@ -33,7 +33,12 @@
 - [9. Train the GNN](#9-train-the-gnn)
 - [10. Enable ESMFold](#10-enable-esmfold-gpu-required)
 - [Environment Variables](#environment-variables)
-- [Key Concepts](#key-concepts-for-interviews)
+- [Key Concepts & Glossary](#key-concepts--glossary)
+  - [Data Sources](#data-sources) — PDB, SAbDab, SKEMPI
+  - [Embeddings & Structure Prediction](#embeddings--structure-prediction) — ESM-2, ESMFold
+  - [Antibody Biology](#antibody-biology) — CDR, VH/VL, ΔΔG, Developability
+  - [Machine Learning](#machine-learning) — GNN, GATv2Conv, MC Dropout, UCB, Pareto, R²
+  - [Pipeline & System](#pipeline--system) — Design Loop, Active Learning, Surrogate Model, MLflow, SPR, ITC
 
 ---
 
@@ -478,14 +483,221 @@ USE_ESMFOLD=true .venv/bin/python -m uvicorn abbind_gnn.api.app:app --port 8000
 
 ---
 
-## Key Concepts (for interviews)
+## Key Concepts & Glossary
 
-| Term | What it means in this system |
-|------|------------------------------|
-| **CDR-H3** | Heavy chain CDR loop 3 — primary antibody binding determinant |
-| **ΔΔG** | Change in binding free energy on mutation (negative = better binding) |
-| **GATv2Conv** | Graph Attention Network v2 — learns which residue contacts matter |
-| **MC Dropout** | Monte Carlo Dropout — 20 forward passes with dropout ON → uncertainty estimate |
-| **UCB** | Upper Confidence Bound — selects candidates with high score OR high uncertainty |
-| **Pareto front** | Set of candidates where no single candidate beats all objectives simultaneously |
-| **Lab-in-the-loop** | Simulated wet lab: adds realistic noise to model predictions |
+---
+
+### Data Sources
+
+**PDB — Protein Data Bank**
+The primary global repository of experimentally determined 3D structures of proteins,
+antibodies, and protein–protein complexes. Structures are solved by X-ray crystallography,
+cryo-EM, or NMR and deposited by research groups worldwide. Each entry is identified by a
+4-character PDB ID (e.g., `1IQD`).
+AbBind-GNN uses PDB-derived structures as a source of geometric templates, interface
+contacts, and residue-level spatial relationships for training and benchmarking.
+
+**SAbDab — Structural Antibody Database**
+A curated database built on top of the PDB, containing cleaned, annotated, and standardised
+antibody structures. It provides:
+- VH/VL sequences (variable heavy and variable light chain)
+- CDR definitions under Chothia, IMGT, and Kabat numbering schemes
+- Antigen partners and binding interface annotations
+- Standardised metadata for computational use
+
+AbBind-GNN uses SAbDab to obtain antibody-specific structural priors, especially for
+CDR-H3 length distributions and interface patterns.
+
+**SKEMPI — Structural Kinetic and Energetic Mutant Protein Interactions**
+A dataset of ~8,000 experimentally measured changes in binding free energy (ΔΔG) caused
+by point mutations at protein–protein interfaces, derived from published biophysical
+assays (SPR, ITC, fluorescence). Covers >300 protein complexes.
+
+AbBind-GNN transforms ΔΔG into a normalised binding score using:
+
+```
+score = 1 / (1 + exp(ΔΔG / 2))
+```
+
+This sigmoid maps ΔΔG=-4 → score≈0.88 (strong binder) and ΔΔG=+4 → score≈0.12
+(weak binder), providing thermodynamic supervision for the surrogate model.
+
+---
+
+### Embeddings & Structure Prediction
+
+**ESM-2 — Evolutionary Scale Modeling 2**
+A large protein language model (650M parameters, `esm2_t33_650M_UR50D`) pre-trained by
+Meta AI on ~250 million UniRef50 protein sequences via masked language modelling — the
+protein equivalent of BERT. For each residue, ESM-2 produces a 1280-dimensional embedding
+encoding:
+- Evolutionary conservation across species
+- Biochemical properties (hydrophobicity, charge, size)
+- Structural tendencies (helix/sheet propensity)
+
+AbBind-GNN uses ESM-2 embeddings as initial node features for both antibody and antigen
+residues. No 3D structure is required.
+
+**ESMFold**
+A structure prediction model (also from Meta AI) that uses ESM-2 internals to predict
+full 3D coordinates (Cα positions) directly from sequence — similar to AlphaFold2 but
+faster. Requires GPU. In AbBind-GNN, ESMFold is available behind the `USE_ESMFOLD=true`
+flag; when disabled, spatial graph edges are inferred from ESM-2 embeddings alone.
+
+**Mock Embedder**
+A deterministic substitute for ESM-2 used in demo mode (`USE_MOCK_ESM=true`). Produces
+Gaussian random vectors seeded by the MD5 hash of the input sequence — same vector for
+the same sequence, different for different sequences. Enables instant startup with no
+1.3GB model download; pipeline mechanics are identical, only biological meaning differs.
+
+---
+
+### Antibody Biology
+
+**CDR — Complementarity Determining Region**
+The six hypervariable loops of an antibody (H1, H2, H3 on the heavy chain; L1, L2, L3
+on the light chain) that form the antigen-binding site. CDRs are embedded within more
+conserved framework regions (FR1–FR4) that provide structural scaffold.
+
+**CDR-H3**
+Heavy chain CDR loop 3 — the most variable CDR in length (5–25 residues) and sequence,
+and typically the primary determinant of binding specificity and affinity. It is the main
+target for computational and experimental antibody engineering.
+AbBind-GNN assigns CDR-H3 a mutation `focus_weight` of 0.7 (70% of mutations target H3)
+and upweights H3 nodes in the GNN attention pooling via a learnable `cdr_gate`.
+
+**VH / VL**
+Variable Heavy chain / Variable Light chain — the antigen-binding domains of an antibody.
+Each contains three CDR loops. Together they form the Fv (fragment variable) region.
+AbBind-GNN currently models VH only; VL integration is a planned extension.
+
+**ΔΔG — Change in Binding Free Energy**
+The thermodynamic quantity measuring how a mutation changes binding strength:
+`ΔΔG = ΔG_mutant − ΔG_wildtype` (units: kcal/mol).
+- ΔΔG < 0: mutation strengthens binding (favourable)
+- ΔΔG > 0: mutation weakens binding (destabilising)
+- Most mutations are destabilising; finding ΔΔG < -1 kcal/mol is considered a significant
+  improvement in drug development.
+
+**Developability**
+The set of biophysical properties determining whether an antibody candidate can be
+manufactured, formulated, stored, and delivered safely. Key factors:
+- **Aggregation** (high hydrophobic fraction → instability)
+- **Charge** (extreme pI → viscosity/solubility problems)
+- **Disulfide bonds** (extra cysteines → scrambling and heterogeneity)
+AbBind-GNN scores these as a composite normalised metric in the multi-objective scorer.
+
+**Chothia Numbering**
+A residue numbering scheme for antibodies that aligns structurally equivalent positions
+across different antibody sequences, enabling consistent CDR boundary definitions
+regardless of insertion/deletion variations. AbBind-GNN uses Chothia heuristics to
+locate CDR positions when exact subsequence matching fails.
+
+---
+
+### Machine Learning
+
+**GNN — Graph Neural Network**
+A class of neural networks that operate directly on graph-structured data by passing
+messages between connected nodes. Each node aggregates information from its neighbours
+iteratively, building up representations that capture local and global graph structure.
+AbBind-GNN uses GNNs because protein interactions are inherently graph-shaped: residues
+are nodes, contacts are edges.
+
+**GATv2Conv — Graph Attention Network v2 Convolution**
+The specific GNN layer used in AbBind-GNN. Extends GAT (Graph Attention Network) with
+*dynamic* attention: the attention coefficient between residues i and j depends on both
+their features simultaneously — `a(W·[hi || hj])` — preventing rank collapse seen in
+GATv1. Uses multi-head attention (8 heads, 256 hidden dimensions) with residual
+connections and LayerNorm.
+
+**MC Dropout — Monte Carlo Dropout**
+An uncertainty estimation technique: dropout layers are kept active at inference time
+(rather than being turned off as in standard evaluation). Running 20 stochastic forward
+passes produces a distribution of predictions. The mean is the point estimate; the
+standard deviation is the **epistemic uncertainty** — how confident the model is.
+High uncertainty flags sequences the model has not seen enough training examples to
+evaluate reliably.
+
+**UCB — Upper Confidence Bound**
+An acquisition function from the multi-armed bandit literature used here for active
+learning candidate selection:
+```
+UCB(x) = score(x) + β · uncertainty(x)
+```
+β controls exploration vs exploitation. High β → favour uncertain candidates (explore);
+low β → favour high-score candidates (exploit). β decays 10% per iteration in AbBind-GNN.
+
+**Pareto Front**
+The set of candidates where no single other candidate dominates on *all* objectives
+simultaneously. A candidate is "dominated" if another exists that scores strictly better
+on every axis (binding, stability, diversity, developability). Non-dominated candidates
+form the Pareto front. Used instead of a weighted sum to avoid pre-committing to
+objective weights before the trade-off landscape is known.
+
+**R² — Coefficient of Determination**
+A regression metric measuring what fraction of the variance in the true scores is
+explained by the model. R²=1 is perfect; R²=0 means the model does no better than
+predicting the mean. Used to evaluate GNN surrogate quality on the SKEMPI holdout set.
+
+**MAE — Mean Absolute Error**
+Average absolute difference between predicted and true binding scores. Reported alongside
+R² as a human-interpretable error (e.g., "average error of ±0.07 score units").
+
+**MSE — Mean Squared Error**
+The training loss function for the GNN: mean of squared differences between predicted and
+true binding scores. Penalises large errors more heavily than MAE.
+
+**MLP — Multi-Layer Perceptron**
+A standard fully-connected feedforward neural network. In AbBind-GNN, a 3-layer MLP
+(with ReLU activations and dropout) takes the pooled graph embedding as input and outputs
+the final binding score prediction.
+
+---
+
+### Pipeline & System
+
+**Lab-in-the-loop**
+The pattern of simulating wet-lab measurement feedback within the computational design
+cycle. After each iteration, selected candidates are passed to a stochastic oracle
+(the lab simulator) that adds realistic noise, systematic bias, soft score compression,
+and occasional catastrophic failures to mimic real assay variability. Observed scores
+feed back into the next iteration's seed selection.
+
+**Active Learning**
+A machine learning paradigm where the model iteratively selects the most informative
+examples to label (here: to "test in the lab"). Contrasted with passive learning (random
+sampling). In AbBind-GNN, the UCB acquisition function implements active learning —
+prioritising candidates that are either predicted to be good *or* highly uncertain.
+
+**Design Loop**
+The core iterative cycle: generate → predict → score → select → observe → update.
+Each iteration produces a new generation of antibody candidates informed by what was
+learned in the previous round. Analogous to directed evolution but guided by a learned
+surrogate model rather than random mutagenesis.
+
+**Surrogate Model**
+A fast computational approximation (here: the GNN) that stands in for an expensive
+measurement (wet-lab binding assay). The surrogate is trained on historical data and used
+to pre-screen thousands of candidates at negligible cost before committing to lab testing.
+
+**MLflow**
+An open-source platform for tracking machine learning experiments. AbBind-GNN logs
+train/val loss, R², and hyperparameters to MLflow per epoch. Available at
+http://localhost:5000 when running via Docker.
+
+**API — Application Programming Interface**
+The set of HTTP endpoints exposed by the FastAPI server (`POST /design`, `POST /predict`,
+`GET /runs`, `GET /health`). Allows programmatic access to the pipeline from any
+language or tool.
+
+**SPR — Surface Plasmon Resonance**
+A label-free biophysical technique for measuring binding kinetics (kon, koff) and
+equilibrium affinity (Kd) between an antibody and antigen. A common source of
+experimentally measured ΔΔG values in SKEMPI. The gold standard for validating
+computational binding predictions.
+
+**ITC — Isothermal Titration Calorimetry**
+A biophysical technique that directly measures the thermodynamics of binding
+(ΔH, ΔS, Kd) by detecting heat released or absorbed during complex formation.
+Another primary source of experimental ΔΔG values in SKEMPI.
